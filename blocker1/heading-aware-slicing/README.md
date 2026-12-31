@@ -1,10 +1,6 @@
 # Heading-Aware Slicing (`blocker1/heading-aware-slicing`)
 
-Fetches a webpage, strips boilerplate HTML, slices the document by its `h1`–`h6` heading hierarchy while preserving exact original text, conditions, units, lists, tables (with headers), and code blocks, and saves everything to the single shared file:
-
-```text
-blocker1/heading-aware-slicing/data/slices.json
-```
+Fetches a webpage, strips boilerplate HTML, slices the document by its `h1`–`h6` heading hierarchy while preserving exact original text, conditions, units, lists, tables (with headers), and code blocks, and returns everything **directly in memory** (never writes `data/slices.json` to disk).
 
 ## How to Run
 
@@ -24,9 +20,8 @@ flowchart LR
     C --> P["parser.py\nparse_html() / get_page_title() / extract_full_text()"]
     P --> S["slicer.py\nslice_document()"]
     P --> T["main.py\ncount_original_tokens()"]
-    S --> ST["storage.py\nsave_slices()"]
-    T --> ST
-    ST --> J["data/slices.json"]
+    S --> O["In-memory dict\n(source_url, title, original_tokens, slice_count, slices)"]
+    T --> O
 ```
 
 ---
@@ -186,53 +181,27 @@ Walks headings (`h1`–`h6`) and content tags (`p`, `ul`, `ol`, `table`, `pre`) 
 
 ---
 
-### 4. `storage.py` — Save Shared `slices.json`
+### 4. `main.py` — In-Memory Pipeline & CLI Entrypoint
 
-Persists sliced document data to the single shared JSON file path.
-
-**Constant:**
-- `SLICES_PATH = Path(__file__).resolve().parent / "data" / "slices.json"`
-
-**Functions & Algorithm:**
-1. `_ensure_parent_dir(path)`: creates parent directories (`mkdir(parents=True, exist_ok=True)`).
-2. `save_slices(payload, path=SLICES_PATH)`:
-   - Calls `_ensure_parent_dir(path)`.
-   - Writes UTF-8 JSON with `ensure_ascii=False` (keeps symbols like `—` readable) and `indent=2`.
-   - Returns `path`.
-
-**Example Input → Output:**
-- Input:
-  ```python
-  save_slices({"source_url": "https://example.com", "title": "Docs", "original_tokens": 1200, "slice_count": 1, "slices": [...]})
-  ```
-- Output:
-  ```text
-  WindowsPath('.../blocker1/heading-aware-slicing/data/slices.json')
-  ```
-
----
-
-### 5. `main.py` — CLI Pipeline Orchestrator
-
-Coordinates fetching, parsing, token counting, slicing, saving, and printing a summary.
+Coordinates fetching, parsing, token counting, slicing, and returning the payload dictionary in memory.
 
 **Functions & Algorithm:**
 1. `_read_url_input()`: reads URL from `sys.argv[1]` if provided, otherwise prompts via `input()`.
 2. `count_original_tokens(text)`: loads `tiktoken.get_encoding("cl100k_base")` and returns `len(encoding.encode(text))`.
-3. `_build_payload(url, title, original_tokens, slices)`: builds the top-level JSON dictionary with `source_url`, `title`, `original_tokens`, `slice_count`, and `slices`.
-4. `_print_summary(title, original_tokens, slice_count, output_path)`: prints title, formatted token count, slice count, and saved path.
-5. `run(url)`: calls `fetch_html` → `parse_html` → `get_page_title` + `count_original_tokens(extract_full_text(soup))` → `slice_document` → `_build_payload` → `save_slices` → `_print_summary`.
-6. `main()`: reads URL via `_read_url_input()`, exits if empty, then calls `run(url)`.
+3. `_build_payload(url, title, original_tokens, slices)`: builds the in-memory dictionary with `source_url`, `title`, `original_tokens`, `slice_count`, and `slices`.
+4. `_print_summary(title, original_tokens, slice_count)`: prints title, formatted token count, and slice count.
+5. `slice_url(url) -> dict`: runs `fetch_html` → `parse_html` → `get_page_title` + `count_original_tokens(extract_full_text(soup))` → `slice_document` → `_build_payload` (no disk writes).
+6. `run(url) -> dict`: calls `slice_url(url)`, prints summary, and returns the payload dict.
+7. `main()`: reads URL via `_read_url_input()`, exits if empty, then calls `run(url)`.
 
 ## Example Output
 ```text
 Fetching: https://docs.python.org/3/library/stdtypes.html
 Title: Built-in Types — Python 3.15.3 documentation
 Original tokens: 54,976
-Slices saved: 72
-Output file: D:\...\blocker1\heading-aware-slicing\data\slices.json
+Slices created: 72
 ```
 
 ## Related Docs
-- [BM25 Search README](../bm25-search/README.md) — consumes the single shared `data/slices.json` produced by this module.
+- [BM25 Search README](../bm25-search/README.md) — imports `crawler.py`, `parser.py`, and `slicer.py` to search URLs in memory.
 - [Tests README](../../tests/README.md) — run `.\.venv\Scripts\pytest.exe -v` to verify search and edge cases.

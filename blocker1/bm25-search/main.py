@@ -1,18 +1,38 @@
-"""Python library & CLI entrypoint for BM25 search over the shared slices.json.
+"""Python library & CLI entrypoint for in-memory BM25 search on any webpage URL.
+
+Never writes ``data/slices.json`` to disk. Fetches, parses, slices, searches,
+and extracts exact evidence completely in memory.
 
 Example library usage:
     from main import search_for_agent
-    response = search_for_agent("How do boolean operations short-circuit?", top_k=2, max_evidence=2)
+    response = search_for_agent(
+        "https://docs.python.org/3/library/stdtypes.html",
+        "How do boolean operations short-circuit?",
+        top_k=2,
+        max_evidence=2,
+    )
 
 Example CLI usage:
-    python blocker1/bm25-search/main.py "How do boolean operations short-circuit?" --top-k 2 --max-evidence 2
+    python blocker1/bm25-search/main.py https://docs.python.org/3/library/stdtypes.html "How do boolean operations short-circuit?" --top-k 2 --max-evidence 2
 """
 
 import argparse
+import sys
+from pathlib import Path
 
 from evidence import extract_evidence
-from search import BM25SliceIndex, SLICES_PATH, load_shared_slices
+from search import BM25SliceIndex
 from token_counter import compute_reduction, count_tokens
+
+# Add heading-aware-slicing to sys.path so we can reuse crawler, parser, and slicer directly
+# without colliding with this folder's own main.py module name.
+SLICING_DIR = Path(__file__).resolve().parent.parent / "heading-aware-slicing"
+if str(SLICING_DIR) not in sys.path:
+    sys.path.insert(0, str(SLICING_DIR))
+
+from crawler import fetch_html
+from parser import extract_full_text, get_page_title, parse_html
+from slicer import slice_document
 
 # Visual divider used between sections of terminal output.
 DIVIDER = "-" * 60
@@ -37,6 +57,32 @@ def _validate_search_limits(top_k: int, max_evidence: int) -> None:
         raise ValueError(f"max_evidence must be >= 1, got {max_evidence}")
 
 
+def _fetch_and_slice(url: str) -> dict:
+    """Fetch, parse, and slice a webpage URL completely in memory.
+
+    Args:
+        url: HTTP/HTTPS webpage URL to fetch and slice.
+
+    Returns:
+        Dictionary with ``source_url``, ``title``, ``original_tokens``, and ``slices``.
+
+    Raises:
+        ValueError: If ``url`` is empty or not an HTTP/HTTPS URL.
+        RuntimeError: If fetching the webpage fails.
+    """
+    html = fetch_html(url)
+    soup = parse_html(html)
+    title = get_page_title(soup)
+    original_tokens = count_tokens(extract_full_text(soup))
+    slices = slice_document(soup, source_url=url.strip())
+    return {
+        "source_url": url.strip(),
+        "title": title,
+        "original_tokens": original_tokens,
+        "slices": slices,
+    }
+
+
 def _format_hit_result(
     hit: dict,
     query: str,
@@ -44,18 +90,6 @@ def _format_hit_result(
     max_evidence: int,
 ) -> dict:
     """Convert one BM25 hit into a structured dictionary for an AI agent.
-
-    Calls ``extract_evidence`` to select up to ``max_evidence`` exact original
-    snippets (sentences, list items, code blocks, or header-prefixed table rows).
-
-    Example output:
-        {
-            "slice_id": "slice_004",
-            "score": 17.1327,
-            "heading_path": ["Built-in Types", "Boolean Operations"],
-            "source_url": "https://docs.python.org/3/library/stdtypes.html",
-            "evidence": ["These are the Boolean operations..."],
-        }
 
     Args:
         hit: Dictionary with ``slice`` and ``score`` keys from ``BM25SliceIndex.search``.
@@ -77,17 +111,23 @@ def _format_hit_result(
     }
 
 
-def search_for_agent(query: str, top_k: int = 3, max_evidence: int = 3) -> dict:
-    """Search the shared slices and return structured evidence with token metrics.
+def search_for_agent(
+    url: str,
+    query: str,
+    top_k: int = 3,
+    max_evidence: int = 3,
+) -> dict:
+    """Fetch a URL in memory, rank slices with BM25, and return exact evidence.
 
     Algorithm:
         1. Validate ``top_k >= 1`` and ``max_evidence >= 1``.
-        2. Load the single shared ``slices.json`` via ``load_shared_slices``.
+        2. Fetch, parse, and slice ``url`` in memory via ``_fetch_and_slice``.
         3. Rank slices with ``BM25SliceIndex.search(query, top_k=top_k)``.
         4. Extract up to ``max_evidence`` exact snippets per hit via ``_format_hit_result``.
         5. Measure returned tokens and savings using ``count_tokens`` and ``compute_reduction``.
 
     Args:
+        url: HTTP/HTTPS webpage URL to fetch and search.
         query: Natural-language search query string.
         top_k: Number of top matching slices to return. Defaults to 3.
         max_evidence: Maximum evidence snippets extracted per slice. Defaults to 3.
@@ -97,16 +137,16 @@ def search_for_agent(query: str, top_k: int = 3, max_evidence: int = 3) -> dict:
         ``max_evidence``, ``results``, and ``token_report``.
 
     Raises:
-        ValueError: If ``top_k < 1`` or ``max_evidence < 1``.
-        FileNotFoundError: If ``slices.json`` does not exist yet.
+        ValueError: If ``url`` is invalid or ``top_k`` / ``max_evidence`` is < 1.
+        RuntimeError: If fetching the webpage fails.
     """
     _validate_search_limits(top_k, max_evidence)
 
-    data = load_shared_slices(SLICES_PATH)
-    source_url = data.get("source_url", "")
-    original_tokens = data.get("original_tokens", 0)
+    data = _fetch_and_slice(url)
+    source_url = data["source_url"]
+    original_tokens = data["original_tokens"]
 
-    hits = BM25SliceIndex(data.get("slices", [])).search(query, top_k=top_k)
+    hits = BM25SliceIndex(data["slices"]).search(query, top_k=top_k)
     results = [
         _format_hit_result(hit, query, source_url, max_evidence)
         for hit in hits
@@ -131,14 +171,13 @@ def _print_header(query: str, source_url: str) -> None:
 
     Args:
         query: The natural-language search query entered by the user.
-        source_url: The original webpage URL saved in ``slices.json``.
+        source_url: The webpage URL that was fetched and searched.
 
     Returns:
         None.
     """
     print(f"Query: {query}")
     print(f"Source: {source_url}")
-    print(f"Shared slices file: {SLICES_PATH}")
     print(DIVIDER)
 
 
@@ -181,15 +220,16 @@ def _print_token_report(stats: dict) -> None:
 
 
 def _parse_args() -> argparse.Namespace:
-    """Define and parse CLI arguments for BM25 search.
+    """Define and parse CLI arguments for in-memory BM25 search.
 
     Args:
         None.
 
     Returns:
-        Parsed ``argparse.Namespace`` with ``query``, ``top_k``, and ``max_evidence``.
+        Parsed ``argparse.Namespace`` with ``url``, ``query``, ``top_k``, and ``max_evidence``.
     """
-    parser = argparse.ArgumentParser(description="Search heading-aware slices with BM25.")
+    parser = argparse.ArgumentParser(description="Search a webpage URL with BM25.")
+    parser.add_argument("url", nargs="?", help="HTTP/HTTPS webpage URL to fetch and search")
     parser.add_argument("query", nargs="?", help="Natural-language search query")
     parser.add_argument("--top-k", type=int, default=3, help="Number of slices to return")
     parser.add_argument(
@@ -201,13 +241,11 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run_query(query: str, top_k: int = 3, max_evidence: int = 3) -> None:
-    """Search the shared slices and print formatted results to the terminal.
-
-    Reuses ``search_for_agent`` so CLI output and AI-agent library output share
-    the exact same ranking, evidence extraction, and token-counting logic.
+def run_query(url: str, query: str, top_k: int = 3, max_evidence: int = 3) -> None:
+    """Search a webpage URL in memory and print formatted results to the terminal.
 
     Args:
+        url: HTTP/HTTPS webpage URL to fetch and search.
         query: Natural-language search query string.
         top_k: Number of top slices to return. Defaults to 3.
         max_evidence: Max evidence snippets extracted per slice. Defaults to 3.
@@ -215,7 +253,7 @@ def run_query(query: str, top_k: int = 3, max_evidence: int = 3) -> None:
     Returns:
         None.
     """
-    response = search_for_agent(query, top_k=top_k, max_evidence=max_evidence)
+    response = search_for_agent(url, query, top_k=top_k, max_evidence=max_evidence)
     _print_header(response["query"], response["source_url"])
 
     results = response["results"]
@@ -232,8 +270,8 @@ def run_query(query: str, top_k: int = 3, max_evidence: int = 3) -> None:
 def main() -> None:
     """Parse CLI arguments (or prompt interactively) and execute BM25 search.
 
-    Exits with a clear error message if the query is blank or if ``--top-k``
-    or ``--max-evidence`` is less than 1.
+    Exits with a clear error message if ``url`` or ``query`` is blank, invalid,
+    or if ``--top-k`` / ``--max-evidence`` is less than 1.
 
     Args:
         None.
@@ -242,13 +280,16 @@ def main() -> None:
         None.
     """
     args = _parse_args()
+    url = args.url.strip() if args.url else input("Enter webpage URL: ").strip()
     query = args.query.strip() if args.query else input("Enter your search query: ").strip()
+    if not url:
+        raise SystemExit("Error: URL cannot be empty.")
     if not query:
         raise SystemExit("Error: query cannot be empty.")
 
     try:
-        run_query(query, top_k=args.top_k, max_evidence=args.max_evidence)
-    except ValueError as exc:
+        run_query(url, query, top_k=args.top_k, max_evidence=args.max_evidence)
+    except (ValueError, RuntimeError) as exc:
         raise SystemExit(f"Error: {exc}") from exc
 
 
