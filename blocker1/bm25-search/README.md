@@ -1,27 +1,25 @@
 # BM25 Search (`blocker1/bm25-search`)
 
-Reads the single shared `slices.json` created by `heading-aware-slicing`, indexes all slices with `BM25Okapi` (`rank-bm25`), retrieves the most relevant slices for a natural-language query, extracts **exact original** sentences, list items, code blocks, or table rows (with headers), and measures token savings with `tiktoken`.
+Fetches and slices any webpage URL **directly in memory** (reusing `heading-aware-slicing`—never writing `data/slices.json`), indexes the slices with `BM25Okapi` (`rank-bm25`), extracts **exact original** sentences, list items, code blocks, or table rows (with headers), and measures token savings with `tiktoken`.
 
 ## How to Run
 
 From the repository root (`search-engine-for-agents`):
 
 ```powershell
-.\.venv\Scripts\python.exe blocker1/bm25-search/main.py "How do boolean operations short-circuit?"
-```
-
-Optional `--top-k` (number of slices, default `3`) and `--max-evidence` (evidence snippets per slice, default `3`):
-
-```powershell
-.\.venv\Scripts\python.exe blocker1/bm25-search/main.py "Operation Result Notes x in s" --top-k 2 --max-evidence 2
+.\.venv\Scripts\python.exe blocker1/bm25-search/main.py https://docs.python.org/3/library/stdtypes.html "How do boolean operations short-circuit?" --top-k 2 --max-evidence 2
 ```
 
 ### Python Library Usage (for AI Agents)
 
 ```python
+import sys
+sys.path.insert(0, "blocker1/bm25-search")
+
 from main import search_for_agent
 
 response = search_for_agent(
+    "https://docs.python.org/3/library/stdtypes.html",
     "How do boolean operations short-circuit?",
     top_k=2,
     max_evidence=2,
@@ -36,30 +34,24 @@ See [tests/README.md](../../tests/README.md):
 .\.venv\Scripts\pytest.exe -v
 ```
 
-Interactive mode (omit the query):
+Interactive mode (omit `url` and/or `query`):
 
 ```powershell
 .\.venv\Scripts\python.exe blocker1/bm25-search/main.py
-```
-
-Also works from inside `blocker1/bm25-search/` because `SLICES_PATH` uses `Path(__file__).resolve()`:
-
-```powershell
-..\..\.venv\Scripts\python.exe main.py "How do boolean operations short-circuit?"
 ```
 
 ## Pipeline Overview
 
 ```mermaid
 flowchart LR
-    J["../heading-aware-slicing/data/slices.json"] --> SR["search.py\nload_shared_slices() + BM25SliceIndex"]
+    U["url + query"] --> M["main.py\nsearch_for_agent()"]
+    M --> HS["heading-aware-slicing\ncrawler + parser + slicer (in memory)"]
+    HS --> SR["search.py\nBM25SliceIndex"]
     TK["tokenizer.py\ntokenize()"] --> SR
     TK --> EV["evidence.py\nextract_evidence()"]
-    Q["Natural-language query"] --> M["main.py\nrun_query()"]
-    M --> SR
     SR --> EV
     EV --> TC["token_counter.py\ncount_tokens() + compute_reduction()"]
-    TC --> OUT["Ranked evidence + heading_path + source_url + token report"]
+    TC --> OUT["Structured dict / CLI output"]
 ```
 
 ---
@@ -87,27 +79,14 @@ Converts headings, slice content, and user queries into lowercase alphanumeric t
 
 ---
 
-### 2. `search.py` — Load Shared Slices & Rank with BM25
+### 2. `search.py` — Rank In-Memory Slices with BM25
 
-Loads the single shared `slices.json` and builds a `rank_bm25.BM25Okapi` index over headings and content.
-
-**Constant:**
-```python
-SLICES_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "heading-aware-slicing"
-    / "data"
-    / "slices.json"
-)
-```
+Builds a `rank_bm25.BM25Okapi` index over headings and content with **no file I/O**.
 
 **Functions & Algorithm:**
-1. `load_shared_slices(path=SLICES_PATH)`:
-   - Raises `FileNotFoundError` with instructions if `slices.json` is missing.
-   - Loads and returns the UTF-8 JSON dict (`source_url`, `original_tokens`, `slices`).
-2. `_rank_score_indices(scores)`:
+1. `_rank_score_indices(scores)`:
    - Returns slice indices sorted from highest BM25 score to lowest.
-3. `BM25SliceIndex`:
+2. `BM25SliceIndex`:
    - `__init__(slices)`: converts every slice to tokens via `_slice_to_tokens` and builds `self.bm25 = BM25Okapi(corpus) if corpus else None` (prevents crashing on empty `slices`).
    - `_slice_to_tokens(slice_obj)`:
      - Joins `heading_path` into `heading_text`.
@@ -204,38 +183,37 @@ Measures exact token counts with OpenAI's `cl100k_base` encoding via `tiktoken`.
 
 ### 5. `main.py` — Python Library & CLI Search Orchestrator
 
-Connects slice loading, BM25 ranking, evidence extraction, and token-reduction reporting.
+Connects in-memory URL slicing, BM25 ranking, evidence extraction, and token-reduction reporting.
 
 **Functions & Algorithm:**
 1. `_validate_search_limits(top_k, max_evidence)`: raises `ValueError` if either value is `< 1`.
-2. `_format_hit_result(hit, query, default_source_url, max_evidence)`: calls `extract_evidence(slice_obj, query, max_items=max_evidence)` and returns `{slice_id, score, heading_path, source_url, evidence}`.
-3. `search_for_agent(query, top_k=3, max_evidence=3) -> dict`:
+2. `_fetch_and_slice(url)`: calls `fetch_html`, `parse_html`, `get_page_title`, `extract_full_text`, `count_tokens`, and `slice_document` completely in memory.
+3. `_format_hit_result(hit, query, default_source_url, max_evidence)`: calls `extract_evidence(slice_obj, query, max_items=max_evidence)` and returns `{slice_id, score, heading_path, source_url, evidence}`.
+4. `search_for_agent(url, query, top_k=3, max_evidence=3) -> dict`:
    - Validates limits via `_validate_search_limits`.
-   - Loads `slices.json` via `load_shared_slices`.
+   - Fetches and slices `url` in memory via `_fetch_and_slice`.
    - Runs `BM25SliceIndex.search(query, top_k=top_k)`.
    - Formats hits via `_format_hit_result`.
    - Measures returned tokens via `count_tokens` and `compute_reduction`.
    - Returns `{query, source_url, top_k, max_evidence, results, token_report}`.
-4. `_parse_args()`: configures optional positional `query`, `--top-k` (default `3`), and `--max-evidence` (default `3`).
-5. `_print_header(query, source_url)`: prints query, source URL, shared `slices.json` path, and divider.
-6. `_print_result(rank, result)`: prints one structured hit from `response["results"]`.
-7. `_print_token_report(stats)`: prints the `tiktoken` reduction summary and whether `>=70%` target is met.
-8. `run_query(query, top_k=3, max_evidence=3)`: calls `search_for_agent` and prints the header, hits, and token report (zero duplicated logic).
-9. `main()`: parses args (or prompts interactively via `input()`), exits on empty query or `ValueError` from invalid limits, and calls `run_query`.
+5. `_parse_args()`: configures positional `url` and `query`, `--top-k` (default `3`), and `--max-evidence` (default `3`).
+6. `_print_header(query, source_url)`, `_print_result(rank, result)`, and `_print_token_report(stats)`: print clean CLI output.
+7. `run_query(url, query, top_k=3, max_evidence=3)`: calls `search_for_agent` and prints the header, hits, and token report.
+8. `main()`: parses args (or prompts interactively via `input()`), exits cleanly on blank/invalid input, and calls `run_query`.
 
 **Edge Cases Handled:**
-- `top_k < 1` or `max_evidence < 1` → raises `ValueError` (CLI exits cleanly with error message).
+- Invalid or empty `url` / `top_k < 1` / `max_evidence < 1` → raises `ValueError` (CLI exits cleanly with error message).
 - All BM25 scores `<= 0` → returns `results: []` (no unrelated slices).
 - Empty, whitespace, or punctuation-only query → returns `results: []`, `returned_tokens: 0`.
 - Oversized `top_k` / `max_evidence` → returns available slices/items without error.
 - Heading-only match → falls back to opening `max_evidence` snippets.
 - Returned tokens > `original_tokens` or `original_tokens <= 0` → clamps savings/reduction safely at `0`.
+- Never creates or reads `data/slices.json`.
 
 **Example Output (`--top-k 2 --max-evidence 2`):**
 ```text
 Query: How do boolean operations short-circuit?
 Source: https://docs.python.org/3/library/stdtypes.html
-Shared slices file: D:\...\blocker1\heading-aware-slicing\data\slices.json
 ------------------------------------------------------------
 [1] slice_004 (score=17.1327)
 Heading path: Built-in Types > Boolean Operations — and , or , not
