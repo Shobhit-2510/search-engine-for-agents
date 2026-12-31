@@ -61,6 +61,9 @@ Rules:
 - Do not introduce complex frameworks without approval.
 - Follow Python PEP 8 conventions.
 - Use type hints where useful.
+- Document every function completely in its docstring, explaining the algorithm/behavior, arguments (`Args`), return values (`Returns`), and examples where helpful.
+- Keep functions short (aim for ~10–20 lines); decompose longer logic into focused helper functions.
+- Add clear inline comments inside longer or complex code blocks to explain non-obvious steps.
 - Handle errors properly.
 
 ## 5. Coding Agent Workflow
